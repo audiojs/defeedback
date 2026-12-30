@@ -13,6 +13,10 @@ export interface NotchbankOptions {
   maxDepth?: number
   /** samples, coefficient morph length on every deploy/deepen (click-free), default 256 */
   ramp?: number
+  /** s, how long a cut stays after its last deploy; doubled each time its howl returns once it has begun to lift, default 5 */
+  hold?: number
+  /** dB/s, how fast it then lifts, default 1 */
+  lift?: number
   /** slots made, the most `cfg[2]` may put in use, default `size` */
   slots?: number
 }
@@ -28,8 +32,12 @@ export interface Notch {
 export interface NotchbankInstance {
   /** Apply the currently active notch cuts to `chunk` in place. Returns `chunk`. */
   process(chunk: Float32Array): Float32Array
-  /** Activate a notch at `freq` (or deepen it, up to `maxDepth`, if one is already active near that frequency). Steals the shallowest slot when the pool is full. */
-  deploy(freq: number): void
+  /** Activate a notch at `freq` (or deepen it, up to `maxDepth`, if one already reaches that frequency: within half its width). When the pool is full, takes the slot whose howl was last heard the longest ago. `probe`: for 0.3 s only. */
+  deploy(freq: number, probe?: boolean | number): void
+  /** Take back what the last `deploy` at `freq` cut. */
+  undo(freq: number): void
+  /** `secs` have passed: probes end, cuts past their hold lift and free their slots. Without it every cut stays. */
+  tick(secs: number): void
   /** Currently active notches. */
   notches(): Notch[]
   /** Apply the cuts to chunk[from..to) in place (allocation-free). */

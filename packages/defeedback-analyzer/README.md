@@ -10,7 +10,7 @@ npm install @audio/defeedback-analyzer
 import analyze from '@audio/defeedback-analyzer'
 ```
 
-Windows one analysis frame, FFTs it, and picks spectral peaks scored by two classical howl criteria: **PNPR** (peak-to-neighboring-power ratio — feedback is far narrower than any musical content) and **PHPR** (peak-to-harmonic-power ratio — a bare howl carries no 2nd/3rd harmonic, a musical tone does). Peak frequencies are parabolically refined in the dB domain (~0.1% accuracy). A relational harmonic gate then drops any peak that sits within 1% of an integer multiple of a stronger lower peak — a musical overtone, not a second howl.
+Windows one analysis frame, FFTs it, and picks spectral peaks scored by two classical howl criteria: **PNPR** (peak-to-neighboring-power ratio — feedback is far narrower than any musical content) and **PHPR** (peak-to-harmonic-power ratio — a bare howl carries no 2nd/3rd harmonic, a musical tone does). Peak frequencies are parabolically refined in the dB domain (~0.1% accuracy). A relational harmonic gate then drops any peak on an integer multiple of a lower peak over −45 dB, within what the two readings err (0.1 bin and 0.05 more each multiple) and no more than 6 dB over it — a musical overtone, not a second howl.
 
 ```js
 let candidates = analyze(frame, { fs: 48000 })

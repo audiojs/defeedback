@@ -96,6 +96,124 @@ test('closed loop — unstable without, stable with (zero-latency path)', () => 
 	ok(tamed < 0.5, 'with suppression it stays bounded (peak ' + tamed.toFixed(3) + ')')
 })
 
+// a loop once it howls: a tone growing by the same factor each time round, then held by the amplifier's limit
+let tone = (n, f, level) => Float32Array.from({ length: n }, (_, i) => 10 ** (level(i / fs) / 20) * Math.sin(2 * Math.PI * f * i / fs))
+let through = (df, d, block = 256) => { for (let i = 0; i < d.length; i += block) df.process(d.subarray(i, i + block)); return d }
+let rms = (d, a, b) => { let s = 0; for (let i = a * fs | 0; i < (b * fs | 0); i++) s += d[i] ** 2; return 10 * Math.log10(s / ((b - a) * fs) + 1e-30) }
+
+test('a cut lifts once its howl is gone (was for good), and past it the sound is the input again', () => {
+	// a howl for 1 s, silence for 1, then music for 32: hold 5 s and 24 dB at 1 dB/s, 29 s at most
+	let n = 34 * fs, x = saw(220, n)
+	for (let i = 0; i < 2 * fs; i++) x[i] = i < fs ? 10 ** ((-60 + 50 * i / fs) / 20) * Math.sin(2 * Math.PI * 3127 * i / fs) : 0
+	let df = defeedback({ fs }), y = x.slice()
+	through(df, y.subarray(0, fs))
+	let cut = df.notches()
+	ok(cut.length === 1 && cut[0].gain <= -9, `the howl's cut: ${cut.map(c => `${c.freq.toFixed(0)} Hz ${c.gain} dB`)}`)
+	through(df, y.subarray(fs, 5 * fs))
+	is(df.notches().map(c => c.gain), cut.map(c => c.gain), 'held 4 s after')
+	through(df, y.subarray(5 * fs))
+	is(df.notches().length, 0, 'none left')
+	ok(y.subarray(33 * fs).every((v, i) => v === x[33 * fs + i]), 'the last second is the input, sample for sample')
+})
+
+test('notchbank: a howl that returns after its cut let go is held twice as long, one that never lets go is not', async () => {
+	let { notchbank } = await import('./index.js'), b = notchbank({ fs, hold: 2, lift: 9 }), quiet = new Float32Array(512)
+	// seconds a deploy lasts, from the last one to the slot's end
+	let lasts = () => { let s = 0; while (b.notches().length && s < 100) { b.tick(0.1); b.process(quiet.fill(0)); s += 0.1 } return s }
+	b.deploy(1000); let first = lasts()
+	b.deploy(1003); let second = lasts()
+	b.deploy(1000); let third = lasts()
+	almost([first, second, third], [3, 5, 9], 0.25, `9 dB at 9 dB/s after 2, 4 and 8 s: ${[first, second, third].map(s => s.toFixed(1))}`)
+	let c = notchbank({ fs, hold: 2, lift: 9, maxDepth: -9 })
+	for (let i = 0; i < 20; i++) { c.deploy(1000); c.tick(1) }
+	let s = 0; while (c.notches().length && s < 100) { c.tick(0.1); c.process(quiet.fill(0)); s += 0.1 }
+	almost(s, 2, 0.25, 'called for every second for 20 s: 2 s from the last, one of them spent')
+})
+
+test('a note is not a howl: notes with weak harmonics that die away or waver are left as they are', () => {
+	// harmonics 26 and 32 dB down, past PHPR's 23 dB: these were cut 24 dB. Real notes come so: of the University of Iowa's
+	// recordings (theremin.music.uiowa.edu/MIS.html) the strongest tone has a PHPR over 23 dB in 24 % of the frames of a
+	// flute's C6 to B6 and 39 % of an oboe's, as this analyzer measures them
+	let note = (level, vib = 0) => { let ph = 0; return Float32Array.from({ length: 3 * fs }, (_, i) => { let t = i / fs; ph += 2 * Math.PI * 880 * (1 + vib * Math.sin(2 * Math.PI * 5.5 * t)) / fs; return 10 ** (level(t) / 20) * (Math.sin(ph) + 0.05 * Math.sin(2 * ph) + 0.025 * Math.sin(3 * ph)) }) }
+	let cases = {
+		'dying away 8 dB/s': note(t => -15 - 8 * t),
+		'with vibrato': note(t => -15 + 1.5 * Math.sin(2 * Math.PI * 5.5 * t), 0.004),
+	}
+	for (let [name, x] of Object.entries(cases)) {
+		let df = defeedback({ fs }), y = through(df, x.slice())
+		ok(!df.notches().length && y.every((v, i) => v === x[i]), `${name}: the input, sample for sample`)
+	}
+})
+
+test('live: a pure note held or swelled as evenly as a howl loses moments to the cuts that ask; by its sound alone it is taken for one', () => {
+	for (let [name, x, most] of [['held', tone(10 * fs, 880, () => -15), 10], ['swelling 2 dB/s', tone(10 * fs, 880, t => -35 + 2 * t), 35]]) {
+		let y = through(defeedback({ fs, live: true }), x.slice()), z = through(defeedback({ fs }), x.slice()), lost = 0
+		for (let t = 0; t < 200; t++) if (rms(y, t / 20, (t + 1) / 20) < rms(x, t / 20, (t + 1) / 20) - 3) lost++
+		ok(lost > 0 && lost <= most, `${name}, live: ${lost} of 200 frames of 50 ms lost over 3 dB`)
+		ok(rms(z, 9, 10) < rms(x, 9, 10) - 9, `${name}, without: ${(rms(z, 9, 10) - rms(x, 9, 10)).toFixed(1)} dB`)
+	}
+})
+
+test('live: a howl held by the amplifier\'s limit under music is broken; its sound alone does not tell it', () => {
+	// a voice (8 harmonics, vibrato) into a loop of 250 samples through a 700 Hz resonance, past its stable gain and clipped,
+	// for a second before the suppressor comes on
+	let run = (g, opts) => {
+		let n = 6 * fs, D = 250, w = 2 * Math.PI * 700 / fs, al = Math.sin(w) / 6, a0 = 1 + al, B = al / a0, A1 = -2 * Math.cos(w) / a0, A2 = (1 - al) / a0
+		let sp = new Float32Array(n + D), mic = new Float32Array(n), b = new Float32Array(64), df = defeedback({ fs, ...opts }), x1 = 0, x2 = 0, y1 = 0, y2 = 0, ph = 0
+		for (let i = 0; i < n; i += 64) {
+			let m = Math.min(64, n - i)
+			for (let j = 0; j < m; j++) {
+				let k = i + j, x = sp[k], y = B * (x - x2) - A1 * y1 - A2 * y2, wave = Math.sin(2 * Math.PI * 5.5 * k / fs), v = 0
+				x2 = x1; x1 = x; y2 = y1; y1 = y; ph += 2 * Math.PI * 233 * (1 + 0.004 * wave) / fs
+				for (let h = 1; h <= 8; h++) v += Math.sin(h * ph) / h
+				mic[k] = b[j] = 0.05 * (1 + 0.3 * wave) * v + y
+			}
+			if (i >= fs) df.process(b.subarray(0, m))
+			for (let j = 0; j < m; j++) sp[i + j + D] = Math.max(-0.5, Math.min(0.5, g * b[j]))
+		}
+		let peak = (a, z) => { let top = -999; for (let f = 690; f < 720; f++) top = Math.max(top, 20 * Math.log10(2 * goertzel(mic, f, a * fs, z * fs))); return top }
+		return [peak(0.5, 1), peak(5, 6)]
+	}
+	for (let g of [1.05, 1.4]) {   // 0.4 and 2.9 dB past stable: the second is at the limit before four frames can show it grow
+		let [on, live] = run(g, { live: true }), [, alone] = run(g, {})
+		ok(on > -10 && live < alone - 15 && alone > -10, `gain ${g}: howls at ${on.toFixed(1)} dB; 4 s on, live, ${live.toFixed(1)}; without, ${alone.toFixed(1)}`)
+	}
+})
+
+test('two howls 2.5 % apart are two notches (any within 3 % used to share one, narrower than that)', async () => {
+	let { notchbank } = await import('./index.js'), b = notchbank({ fs })
+	b.deploy(2000); b.deploy(2050); b.deploy(2010)
+	is(b.notches().map(c => c.gain), [-18, -9], '2010 Hz, within half the width of 2000 at Q 30 (33 Hz), deepens it')
+	ok(b.notches()[1].freq === 2050 && b.notches()[0].freq === 2005, 'the first moves halfway to where its howl is now')
+})
+
+test('analyzer: a howl by chance near a high multiple of a lower tone is seen; the overtone itself is not', async () => {
+	// 4393 Hz is 14.89 times 295 Hz, 32 Hz off its 15th overtone: 1 % of the multiple, as the gate was, hid it
+	let { analyze } = await import('./index.js'), at = f => {
+		let d = saw(295, 2048, 0.1); for (let i = 0; i < 2048; i++) d[i] += 0.03 * Math.sin(2 * Math.PI * f * i / fs)
+		return analyze(d, { fs, maxCandidates: 16 }).some(c => Math.abs(c.freq - f) < 5)
+	}
+	ok(at(4393), '4393 Hz a candidate'); ok(!at(295 * 15), '4425 Hz, the overtone, none')
+	// ±4..6 bins about a peak five from the end: those there are (was NaN, which no threshold passes)
+	let k = 1019, d = Float32Array.from({ length: 2048 }, (_, i) => 0.3 * Math.sin(2 * Math.PI * k * i / 2048 + 0.3)), top = analyze(d, { fs })[0]
+	ok(Math.abs(top.freq - k * fs / 2048) < 5 && top.pnpr > 60, `bin ${k} of 1024: PNPR ${top.pnpr.toFixed(0)} dB`)
+})
+
+test('tracker: a pitch read a hair apart from frame to frame is one howl', async () => {
+	let { tracker } = await import('./index.js'), t = tracker(), howls = []
+	for (let i = 0; i < 12; i++) howls.push(...t.update([{ freq: i % 2 ? 503 : 504.4, level: -50 + 2 * i, pnpr: 40, phpr: 40 }]))
+	is(howls.length, 2, '2 dB a frame: at the 8th, and rising still at the 11th')
+	ok(howls.every(h => !h.probe))
+})
+
+test('the first analysis makes no array: the transform\'s tables are made with the suppressor, off the audio thread', () => {
+	let df = defeedback({ fs, window: 8192 }), d = new Float32Array(8192 + 64)   // a size no other test takes
+	df.process(d.subarray(0, 8000))
+	let before = process.memoryUsage().arrayBuffers
+	df.process(d.subarray(8000))
+	is(process.memoryUsage().arrayBuffers - before, 0, 'bytes')
+})
+
 test('Q — former option name q still works, on the suppressor and its notch bank', () => {
 	let x = saw(220, fs)
 	for (let i = 0; i < fs; i++) x[i] += 0.3 * Math.sin(2 * Math.PI * 3127 * i / fs)
@@ -115,9 +233,10 @@ function howling (n, howlF = 3127) {
 	for (let i = 0; i < n; i++) d[i] += 10 ** ((-50 + 40 * (i / n)) / 20) * Math.sin(2 * Math.PI * howlF * i / fs)
 	return d
 }
-// the manifest under a host's calls of 128 frames, its values from `at(frame)` (numbers as 1-length Float32Arrays)
+// the manifest under a host's calls of 128 frames, its values from `at(frame)` (numbers as 1-length Float32Arrays,
+// bools as they are)
 function hosted (x, at = () => ({})) {
-	let values = f => Object.fromEntries(Object.entries(atom.params).map(([k, s]) => [k, Float32Array.of(at(f)[k] ?? s.default)]))
+	let values = f => Object.fromEntries(Object.entries(atom.params).map(([k, s]) => { let v = at(f)[k] ?? s.default; return [k, s.type === 'bool' ? v : Float32Array.of(v)] }))
 	let proc = atom({ sampleRate: fs, maxBlockSize: 128, maxChannels: 1, params: values(0) }), out = new Float32Array(x.length)
 	for (let i = 0; i < x.length; i += 128) { let o = out.subarray(i, i + 128); proc([[x.subarray(i, i + 128)]], [[o]], values(i)) }
 	return out
@@ -133,7 +252,7 @@ test('manifest: Q is live: a change reshapes the notches deployed, the same bank
 	ok(diff > 1e-3, `heard: ${diff.toFixed(4)}`)
 	// the bank itself: deploy, then a new Q, morphed over its ramp, then its coefficients are peaking's
 	let a = defeedback({ fs, slots: 4 }), b = defeedback({ fs, Q: 60, slots: 4 }), y = new Float32Array(1024)
-	for (let i = 0; i < 4; i++) a.process(Float32Array.from(howling(2048)))
+	a.process(howling(fs))
 	let f0 = a.notches()[0]
 	ok(f0, `a notch deployed: ${f0 && f0.freq.toFixed(1)} Hz, ${f0 && f0.gain.toFixed(1)} dB`)
 	a.cfg[0] = 60; a.process(y)
@@ -187,17 +306,17 @@ test('notchbank: a new Q leaves a notch that is going flat to go flat: freed, it
 // the defaults and with each param moving every block, one case after another in one process. Where V8 boxes a number
 // moves with its version: measured on Node 20, 22 and 25
 test('manifest: allocates nothing in process, at its defaults and as its params move', { skip: +process.versions.node.split('.')[0] < 20 && 'measured on Node 20 and later' }, () => {
-	let cases = [[], ['notches', 1, 24], ['Q', 10, 100], ['strength', 0, 1]]
+	let cases = [[], ['notches', 1, 24], ['Q', 10, 100], ['strength', 0, 1], ['live']]
 	let child = `
 		import { defeedback as m } from ${JSON.stringify(import.meta.resolve('./audio.js'))}
 		import { PerformanceObserver } from 'node:perf_hooks'
 		let counts = []
 		for (let [key, a, b] of JSON.parse(process.argv[1])) {
-			let given = () => Object.fromEntries(Object.entries(m.params).map(([k, s]) => [k, Float32Array.of(s.default)]))
+			let given = () => Object.fromEntries(Object.entries(m.params).map(([k, s]) => [k, s.type === 'bool' ? k === key : Float32Array.of(s.default)]))
 			let params = given(), proc = m({ sampleRate: 48000, maxBlockSize: 128, maxChannels: 2, params: given() })
 			let src = [0, 1].map(c => Float32Array.from({ length: 512 }, (_, i) => 0.5 * Math.sin(i * 0.1 + c) + 0.1 * Math.sin(i * 1.7) + 0.05 * Math.sin(i * i * 0.37 + c)))
 			let ins = Array.from({ length: 64 }, (_, k) => [src.map(c => c.subarray(k * 8, k * 8 + 8))]), outs = [[new Float32Array(8), new Float32Array(8)]]
-			let v = key ? params[key] : null, to = Float32Array.of(a ?? 0, b ?? 0)
+			let v = a == null ? null : params[key], to = Float32Array.of(a ?? 0, b ?? 0)
 			let run = n => { for (let i = 0; i < n; i++) { if (v) v[0] = to[i & 1]; proc(ins[i & 63], outs, params) } }
 			run(1 << 15); globalThis.gc()
 			let gcs = 0, seen = new PerformanceObserver(list => { gcs += list.getEntries().length }); seen.observe({ entryTypes: ['gc'] })
@@ -206,5 +325,5 @@ test('manifest: allocates nothing in process, at its defaults and as its params 
 		}
 		console.log(JSON.stringify(counts))`
 	let counts = JSON.parse(execFileSync(process.execPath, ['--max-semi-space-size=1', '--expose-gc', '--no-concurrent-recompilation', '--input-type=module', '-e', child, JSON.stringify(cases)], { encoding: 'utf8' }))
-	cases.forEach(([key, a, b], k) => is(counts[k], 0, `${key ? `${key} ${a} ↔ ${b} each block` : 'defaults'}: ${counts[k]} collections in 2^16 blocks`))
+	cases.forEach(([key, a, b], k) => is(counts[k], 0, `${a != null ? `${key} ${a} ↔ ${b} each block` : key ? `${key} on` : 'defaults'}: ${counts[k]} collections in 2^16 blocks`))
 })

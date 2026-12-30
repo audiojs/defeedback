@@ -3,23 +3,32 @@
 // coefficients linearly over a short ramp, so there are no clicks. A repeated deploy
 // on the same frequency deepens the cut (residual howl still growing → cut harder).
 //
+// A cut is not for good: once no howl has called for it for its hold, it lifts slowly and frees its slot. A howl that
+// comes back finds its slot and holds it twice as long, so a notch the loop needs stays and one it no longer needs goes
+// (Terada & Murase's rule, a hold the longer the sooner the howl returns, as told in van Waterschoot & Moonen, "Fifty
+// Years of Acoustic Feedback Control", Proc. IEEE 99(2), 2011, § V-C).
+//
 // Each slot lives in typed arrays (a number written to an object's field is a new object in V8), so `process`
 // and `run` allocate nothing, and a `deploy` one number (16 bytes). The cut is @audio/biquad's `peaking` (RBJ
 // Audio-EQ-Cookbook), its arithmetic written out into the slot's coefficients. `cfg` = [Q, depth, slots in use] may
 // change between calls: a new Q morphs every active notch to its new shape, a new depth applies to the deploys after
 // it, and slots past the count in use morph flat and then go.
 
-const PI2 = Math.PI * 2
+// the longest hold, and how long a probe cuts, s
+const PI2 = Math.PI * 2, LONGEST = 600, PROBE = 0.3
 
 /**
  * @param {object} opts — { fs=44100, size=12, Q=30 (`q`: former name), depth=-9 (dB per deploy),
- *   maxDepth=-24, ramp=256 (samples coefficient morph), slots=size (the most `cfg[2]` may set) }
- * @returns {{ process(chunk): chunk, run(chunk, from, to), deploy(freq): void, notches(): Array, retune(), cfg }}
+ *   maxDepth=-24, ramp=256 (samples coefficient morph), slots=size (the most `cfg[2]` may set), hold=5 (s a cut stays
+ *   after its howl was last heard), lift=1 (dB/s it then lets go) }
+ * @returns {{ process(chunk): chunk, run(chunk, from, to), deploy(freq, probe), undo(freq), tick(secs), notches(): Array, retune(), cfg }}
  */
-export default function notchbank ({ fs = 44100, size = 12, Q, q, depth = -9, maxDepth = -24, ramp = 256, slots = size } = {}) {
+export default function notchbank ({ fs = 44100, size = 12, Q, q, depth = -9, maxDepth = -24, ramp = 256, slots = size, hold = 5, lift = 1 } = {}) {
 	Q ??= q ?? 30
 	let N = Math.max(slots, size)
 	let freq = new Float64Array(N), gain = new Float64Array(N), t = new Float64Array(N).fill(1), active = new Uint8Array(N)
+	// per slot: seconds since its last deploy, its hold, whether that deploy was a probe, and the dB it cut
+	let idle = new Float64Array(N).fill(Infinity), keep = new Float64Array(N).fill(hold), probing = new Uint8Array(N), last = new Float64Array(N)
 	// per slot: x1 x2 y1 y2; and b0 b1 b2 a1 a2 now, at the morph's start and at its end
 	let mem = new Float64Array(4 * N), cur = new Float64Array(5 * N), from = new Float64Array(5 * N), to = new Float64Array(5 * N)
 	for (let s = 0; s < N; s++) cur[5 * s] = from[5 * s] = to[5 * s] = 1
@@ -62,27 +71,54 @@ export default function notchbank ({ fs = 44100, size = 12, Q, q, depth = -9, ma
 		}
 	}
 
+	// the slot whose notch reaches a frequency: within half its width, where it cuts half its dB at least. Past that the
+	// howl has another notch of its own. A slot let go still answers for its frequency, until it is taken for another
+	function reach (freq_, use) {
+		let s = -1, near = 0.5 / cfg[0]
+		for (let k = 0; k < use; k++) {
+			let d = Math.abs(freq[k] - freq_) / freq_
+			if (active[k] < 2 && d < near) { near = d; s = k }
+		}
+		return s
+	}
+	// the slot at its gain, or flat and then free
+	function settle (s) {
+		if (gain[s] < -0.1) return morph(s, false)
+		active[s] = 2; morph(s, true)
+	}
+	function undo (s) { probing[s] = 0; gain[s] -= last[s]; last[s] = 0; settle(s) }
+
 	return {
 		cfg,
-		deploy (freq_) {
-			let use = cfg[2], s = -1
+		deploy (freq_, probe) {
+			let use = cfg[2]
 			if (!(use >= 1)) return   // no slot in use
-			for (let k = 0; k < use; k++) if (active[k] === 1 && Math.abs(freq[k] - freq_) / freq_ < 0.03) { s = k; break }
-			if (s >= 0) {
-				if (gain[s] <= maxDepth + 1) return
-				gain[s] = Math.max(maxDepth, gain[s] + cfg[1])
-			} else {
-				for (let k = 0; k < use; k++) if (!active[k]) { s = k; break }
-				if (s < 0) { // steal the shallowest (the last of them, as reduce((a, b) => a.gain > b.gain ? a : b) picks)
-					s = 0
-					for (let k = 1; k < use; k++) if (!(gain[s] > gain[k])) s = k
-					mem.fill(0, 4 * s, 4 * s + 4)
-				}
-				active[s] = 1
-				freq[s] = freq_
-				gain[s] = cfg[1]
+			let s = reach(freq_, use)
+			if (s < 0) {
+				// a free slot, the longest out of use; none free, the notch whose howl was last heard the longest ago
+				s = 0
+				for (let k = 1; k < use; k++) if (!active[k] === !active[s] ? idle[k] > idle[s] : !active[k]) s = k
+				mem.fill(0, 4 * s, 4 * s + 4)
+				freq[s] = freq_; gain[s] = 0; keep[s] = hold
 			}
+			else if (!active[s]) { freq[s] = freq_; gain[s] = 0 }
+			else freq[s] = (freq[s] + freq_) / 2   // toward where the howl is now
+			// back once its notch let go: the loop needs it still
+			if (idle[s] > keep[s] && idle[s] < Infinity && !probe) keep[s] = Math.min(LONGEST, 2 * keep[s])
+			if (probing[s]) gain[s] -= last[s]   // the howl a probe was for: its cut is this one's
+			active[s] = 1; idle[s] = 0; probing[s] = probe ? 1 : 0
+			last[s] = probe ? cfg[1] : Math.max(maxDepth - gain[s], cfg[1])
+			gain[s] += last[s]
 			morph(s, false)
+		},
+		undo (freq_) { let s = reach(freq_, N); if (s >= 0 && last[s]) undo(s) },
+		tick (secs) {
+			for (let s = 0; s < N; s++) {
+				idle[s] += secs
+				if (active[s] !== 1) continue
+				if (probing[s]) { if (idle[s] >= PROBE) undo(s) }
+				else if (idle[s] > keep[s]) { gain[s] += lift * secs; settle(s) }
+			}
 		},
 		process (chunk) { run(chunk, 0, chunk.length); return chunk },
 		run,

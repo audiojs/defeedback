@@ -26,10 +26,11 @@ export default function analyze (data, { fs = 44100, maxCandidates = 6, floor = 
 export function candidates (n) {
 	let half = n / 2, m = half + 1, win = new Float64Array(n)
 	for (let i = 0; i < n; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / n)
-	let f = () => new Float64Array(m)
+	let f = () => new Float64Array(m), buf = new Float64Array(n)
+	fft(buf)   // makes its tables for a new size at the first call: here, not in the first analysis, on the audio thread
 	return {
 		n: 0, cfg: Float64Array.of(44100, 6, -70), freq: f(), level: f(), pnpr: f(), phpr: f(), kc: f(),
-		win, buf: new Float64Array(n), mag: f(),
+		win, buf, mag: f(),
 		// the peaks in bin order before the gate: level, pnpr, phpr, kc; which pass it; their order by level
 		pl: f(), pn: f(), ph: f(), pk: f(), keep: new Uint8Array(m), ord: new Int32Array(m),
 	}
@@ -44,21 +45,23 @@ export function analyzeInto (data, c) {
 	for (let k = 0; k <= half; k++) mag[k] = re[k] * re[k] + im[k] * im[k]
 
 	// dB of a power p is 10 log10(p + 1e-20); a harmonic's power, the most of the bins around it
-	let m = 0
+	let m = 0, least = 10 ** (floor / 10) * n * n / 4
 	let kMin = Math.max(4, Math.round(100 * n / fs)) // ignore <100 Hz rumble
 	for (let k = kMin; k < half - 4; k++) {
-		if (mag[k] <= mag[k - 1] || mag[k] < mag[k + 1]) continue
+		if (mag[k] < least || mag[k] <= mag[k - 1] || mag[k] < mag[k + 1]) continue
 		let level = 10 * Math.log10(mag[k] * 4 / (n * n) + 1e-20) // rough dBFS calibration
-		if (level < floor) continue
 		// parabolic freq refinement (dB domain)
 		let la = Math.log(mag[k - 1] + 1e-20), lb = Math.log(mag[k] + 1e-20), lc = Math.log(mag[k + 1] + 1e-20)
 		let off = 0.5 * (la - lc) / (la - 2 * lb + lc || 1e-12)
 		if (!(off > -1 && off < 1)) off = 0
 		let kc = k + off
-		// PNPR: peak vs mean power a few bins away (±4..8) — feedback is far narrower than music
-		// (within 6 bins of either end a neighbour lies past the spectrum and the mean is NaN, as reading past it made it; a read
-		// past a typed array had V8 box every power this loop loaded)
-		let nb = k >= 6 && k + 6 <= half ? (mag[k - 4] + mag[k - 5] + mag[k - 6] + mag[k + 4] + mag[k + 5] + mag[k + 6]) / 6 : NaN
+		// PNPR: peak vs mean power a few bins away (±4..6, those the spectrum has) — feedback is far narrower than music
+		let nb = 0, of = 0
+		for (let d = 4; d <= 6; d++) {
+			if (k >= d) { nb += mag[k - d]; of++ }
+			if (k + d <= half) { nb += mag[k + d]; of++ }
+		}
+		nb /= of
 		let dk = 10 * Math.log10(mag[k] + 1e-20)
 		let pnpr = dk - 10 * Math.log10(nb + 1e-20)
 		// PHPR: peak vs its own 2nd/3rd harmonics — a bare howl has none
@@ -68,8 +71,10 @@ export function analyzeInto (data, c) {
 		let phpr = dk - 10 * Math.log10(Math.max(h2, h3) + 1e-20)
 		pl[m] = level; pn[m] = pnpr; ph[m] = phpr; pk[m] = kc; keep[m] = 1; m++
 	}
-	// relational harmonic gate: a peak that sits within 1% of an integer multiple of a
-	// strong lower peak is a musical overtone, not feedback (parabolic freqs ≈ 0.1% accurate).
+	// relational harmonic gate: a peak on an integer multiple of a strong lower peak is a musical overtone, not feedback.
+	// On it means within what the two readings err: a tenth of a bin, and a twentieth more each multiple for the
+	// fundamental's own (1% of the multiple, as it was, spanned ±40 Hz at the 17th of 227 Hz and hid howls there); and an
+	// overtone is not over its fundamental by more than 6 dB.
 	// The peaks lie in bin order, two bins apart at least, so in order of kc too: the fundamentals are the first 8 over
 	// −45 dB
 	for (let i = 0; i < m; i++) {
@@ -78,7 +83,7 @@ export function analyzeInto (data, c) {
 			seen++
 			if (pk[f] >= pk[i] * 0.75) break
 			let r = Math.round(pk[i] / pk[f])
-			if (r >= 2 && Math.abs(pk[i] - r * pk[f]) / (r * pk[f]) < 0.01) { keep[i] = 0; break }
+			if (r >= 2 && pl[i] < pl[f] + 6 && Math.abs(pk[i] - r * pk[f]) < 0.1 + 0.05 * r) { keep[i] = 0; break }
 		}
 	}
 	// the strongest first, ties in bin order (a stable sort by level, as Array.prototype.sort is)
